@@ -27,7 +27,64 @@ def call_ollama_stream(prompt: str, model: str = MODEL_NAME):
     """
     Call Ollama /api/generate with streaming enabled and yield SSE chunks.
     This generator yields SSE-formatted text: 'data: <text>\\n\\n'
-    It tries to handle common Ollama streaming formats; falls back to raw lines.
+    It tries to handle common    # ...existing code...
+    
+    with requests.post(url, headers=headers, json=payload, stream=True) as resp:
+        resp.raise_for_status()
+        # iterate over byte chunks / lines
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if not raw_line:
+                continue
+            line = raw_line.strip()
+            # Ollama often sends JSON objects per line when streaming; try to parse
+            try:
+                obj = json.loads(line)
+                # Try a few common shapes to extract generated text
+                text = None
+
+                # --- prefer Ollama's "response" field ---
+                if isinstance(obj, dict) and "response" in obj:
+                    text = obj.get("response")
+                # --- fallback to other known formats ---
+                if not text and isinstance(obj, dict):
+                    text = obj.get("text")
+                    if not text and "choices" in obj:
+                        try:
+                            ch = obj["choices"][0]
+                            if isinstance(ch, dict):
+                                delta = ch.get("delta") or {}
+                                text = delta.get("content") or text
+                                if not text and "message" in ch:
+                                    msg = ch["message"]
+                                    if isinstance(msg, dict):
+                                        text = msg.get("content")
+                        except Exception:
+                            text = None
+
+                # Emit SSE events for text chunks.
+                # Preserve empty lines by emitting a small placeholder token "__PARA__"
+                # so the frontend can convert it to real blank lines.
+                if text is not None:
+                    parts = text.split("\n")
+                    for part in parts:
+                        if part == "":
+                            # send placeholder to indicate a paragraph/blank line
+                            yield f"data: __PARA__\n"
+                        else:
+                            yield f"data: {part}\n"
+                    # end of SSE event
+                    yield "\n"
+
+                if isinstance(obj, dict) and obj.get("done") is True:
+                    break
+
+                if not text:
+                    yield f"data: {line}\n\n"
+
+            except json.JSONDecodeError:
+                # Not JSON — send raw text as single data event
+                yield f"data: {line}\n\n"
+    # ...existing code... Ollama streaming formats; falls back to raw lines.
     """
     url = f"{OLLAMA_URL}/api/generate?stream=true"
     headers = {"Content-Type": "application/json"}
@@ -55,22 +112,18 @@ def call_ollama_stream(prompt: str, model: str = MODEL_NAME):
                 # Try a few common shapes to extract generated text
                 text = None
 
-                # --- NEW: prefer Ollama's "response" field ---
+                # --- prefer Ollama's "response" field ---
                 if isinstance(obj, dict) and "response" in obj:
                     text = obj.get("response")
                 # --- fallback to other known formats ---
                 if not text and isinstance(obj, dict):
-                    # shape: { "text": "..." }
                     text = obj.get("text")
-                    # shape: {"choices":[{"delta":{"content":"..."}}]}
                     if not text and "choices" in obj:
                         try:
                             ch = obj["choices"][0]
                             if isinstance(ch, dict):
-                                # new delta format
                                 delta = ch.get("delta") or {}
                                 text = delta.get("content") or text
-                                # older shape message -> content
                                 if not text and "message" in ch:
                                     msg = ch["message"]
                                     if isinstance(msg, dict):
@@ -78,25 +131,28 @@ def call_ollama_stream(prompt: str, model: str = MODEL_NAME):
                         except Exception:
                             text = None
 
-                # Emit SSE events for non-empty text chunks
-                if text:
-                    # Preserve newlines as separate SSE data events
-                    for part in text.split("\n"):
-                        if part != "":
+                # Emit SSE events for text chunks.
+                # Preserve empty lines by emitting a small placeholder token "__PARA__"
+                # so the frontend can convert it to real blank lines.
+                if text is not None:
+                    parts = text.split("\n")
+                    for part in parts:
+                        if part == "":
+                            # send placeholder to indicate a paragraph/blank line
+                            yield f"data: __PARA__\n"
+                        else:
                             yield f"data: {part}\n"
+                    # end of SSE event
                     yield "\n"
 
-                # If the Ollama JSON signals completion, break the stream
                 if isinstance(obj, dict) and obj.get("done") is True:
                     break
 
-                # fallback: send raw JSON line if we couldn't extract text
                 if not text:
                     yield f"data: {line}\n\n"
 
             except json.JSONDecodeError:
-                # Not JSON — send raw text
-                # Some servers send raw text chunks
+                # Not JSON — send raw text as single data event
                 yield f"data: {line}\n\n"
 
 
@@ -106,7 +162,20 @@ def idea():
     Returns an SSE stream with a generated business idea for AI Agents.
     """
     prompt = (
-        "Reply with a new business idea for AI Agents, formatted with headings, "
-        "sub-headings and bullet points."
+        "You are an assistant that outputs a single, well-structured business idea "
+        "in valid Markdown only. Use this exact structure:\n\n"
+        "# <Title>\n\n"
+        "## Overview\n\n"
+        "<Short paragraph>\n\n"
+        "## Key Features\n\n"
+        "- Feature 1\n"
+        "- Feature 2\n"
+        "- Feature 3\n\n"
+        "## Benefits\n\n"
+        "- Benefit 1\n"
+        "- Benefit 2\n\n"
+        "Do NOT include anything outside this Markdown structure. Use '-' for bullets, "
+        "include blank lines between sections, and keep headings concise."
+        "\n\nNow produce one original business idea for AI Agents."
     )
     return StreamingResponse(call_ollama_stream(prompt), media_type="text/event-stream")

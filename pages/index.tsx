@@ -9,20 +9,69 @@ export default function Home() {
     const [idea, setIdea] = useState<string>('…loading');
 
     useEffect(() => {
-        const evt = new EventSource('http://localhost:8000/api'); // explicit backend URL + port
-        // const evt = new EventSource('/api');
-        let buffer = '';
+        // Replace EventSource with fetch streaming
+        const controller = new AbortController();
+        let acc = '';
 
-        evt.onmessage = (e) => {
-            buffer += e.data;
-            setIdea(buffer);
-        };
-        evt.onerror = () => {
-            console.error('SSE error, closing');
-            evt.close();
+        const streamFetch = async () => {
+            try {
+                const res = await fetch('http://localhost:8000/api', {
+                    method: 'GET',
+                    headers: { Accept: 'text/event-stream' },
+                    signal: controller.signal,
+                });
+
+                if (!res.ok || !res.body) {
+                    console.error('Fetch failed', res.status);
+                    setIdea('Error: failed to connect');
+                    return;
+                }
+
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder();
+                let buf = '';
+
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    buf += decoder.decode(value, { stream: true });
+
+                    // SSE format: lines separated by CRLF or LF. We extract "data: ..." lines.
+                    const parts = buf.split(/\r?\n/);
+                    // keep last partial line in buf
+                    buf = parts.pop() || '';
+
+                    for (const line of parts) {
+                        if (!line) continue;
+                        if (line.startsWith('data:')) {
+                            let chunk = line.replace(/^data:\s?/, '');
+                            // convert backend paragraph placeholder(s) into a single paragraph break
+                            // collapse consecutive placeholders into one paragraph break
+                            chunk = chunk.replace(/(?:__PARA__)+/g, '\n\n');
+                            acc += chunk;
+                            // update state with accumulated content so UI streams incrementally
+                            setIdea(acc);
+                        }
+                        // ignore other SSE fields (event:, id:, etc.)
+                    }
+                }
+
+                // flush any remaining buffer (if it contains a final data: line)
+                if (buf.startsWith('data:')) {
+                    let chunk = buf.replace(/^data:\s?/, '');
+                    chunk = chunk.replace(/(?:__PARA__)+/g, '\n\n');
+                    acc += chunk;
+                    setIdea(acc);
+                }
+            } catch (err: any) {
+                if (err.name === 'AbortError') return;
+                console.error('Stream error', err);
+                setIdea('Error: streaming failed');
+            }
         };
 
-        return () => { evt.close(); };
+        streamFetch();
+        return () => { controller.abort(); };
     }, []);
 
     return (
