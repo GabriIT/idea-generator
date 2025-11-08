@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, FormEvent } from 'react';
+import { useState, FormEvent, useRef, useEffect } from 'react';
 import { useAuth } from '@clerk/nextjs';
 import DatePicker from 'react-datepicker';
 import ReactMarkdown from 'react-markdown';
@@ -21,46 +21,119 @@ function ConsultationForm() {
     const [output, setOutput] = useState('');
     const [loading, setLoading] = useState(false);
 
+    // Refs to keep connection state across reconnect attempts
+    const controllerRef = useRef<AbortController | null>(null);
+    const isConnectingRef = useRef(false);
+
+    useEffect(() => {
+        // Clean up connection on unmount
+        return () => {
+            if (controllerRef.current) {
+                controllerRef.current.abort();
+            }
+        };
+    }, []);
+
     async function handleSubmit(e: FormEvent) {
         e.preventDefault();
         setOutput('');
         setLoading(true);
 
-        const jwt = await getToken();
-        if (!jwt) {
-            setOutput('Authentication required');
-            setLoading(false);
-            return;
-        }
+        const payload = {
+            patient_name: patientName,
+            date_of_visit: visitDate?.toISOString().slice(0, 10),
+            notes,
+        };
 
-        const controller = new AbortController();
         let buffer = '';
 
-        await fetchEventSource('/api/consultation', {
-            signal: controller.signal,
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${jwt}`,
-            },
-            body: JSON.stringify({
-                patient_name: patientName,
-                date_of_visit: visitDate?.toISOString().slice(0, 10),
-                notes,
-            }),
-            onmessage(ev) {
-                buffer += ev.data;
-                setOutput(buffer);
-            },
-            onclose() {
-                setLoading(false);
-            },
-            onerror(err) {
-                console.error('SSE error:', err);
-                controller.abort();
-                setLoading(false);
-            },
-        });
+        const connectWithFreshToken = async () => {
+            if (isConnectingRef.current) return;
+            isConnectingRef.current = true;
+
+            try {
+                // Abort previous connection if any
+                if (controllerRef.current) {
+                    controllerRef.current.abort();
+                }
+                controllerRef.current = new AbortController();
+
+                const jwt = await getToken();
+                if (!jwt) {
+                    setOutput('Authentication required');
+                    setLoading(false);
+                    isConnectingRef.current = false;
+                    return;
+                }
+
+                await fetchEventSource('/api/consultation', {
+                    signal: controllerRef.current.signal,
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${jwt}`,
+                    },
+                    body: JSON.stringify(payload),
+                    onmessage(ev) {
+                        buffer += ev.data;
+                        setOutput(buffer);
+                    },
+                    onopen: async (response) => {
+                        // If the server immediately rejects with 403 (expired token), get a fresh one and reconnect
+                        if (response.ok) {
+                            isConnectingRef.current = false;
+                        } else if (response.status === 403) {
+                            isConnectingRef.current = false;
+                            buffer = '';
+                            setOutput('Refreshing connection...');
+                            setTimeout(() => connectWithFreshToken(), 1000);
+                            throw new Error('Authentication failed - triggering reconnect');
+                        } else {
+                            isConnectingRef.current = false;
+                            throw new Error(`HTTP ${response.status}`);
+                        }
+                    },
+                    onclose() {
+                        setLoading(false);
+                        isConnectingRef.current = false;
+                    },
+                    onerror(err) {
+                        console.error('SSE error:', err);
+                        isConnectingRef.current = false;
+
+                        // If the error is a Response with 403, refresh token and reconnect
+                        if (err instanceof Response && err.status === 403) {
+                            buffer = '';
+                            setOutput('Refreshing connection...');
+                            setTimeout(() => connectWithFreshToken(), 1000);
+                            return;
+                        }
+
+                        // Otherwise abort and stop loading
+                        controllerRef.current?.abort();
+                        setLoading(false);
+                    },
+                });
+            } catch (error: unknown) {
+                console.error('Failed to connect:', error);
+                isConnectingRef.current = false;
+
+                // If it wasn't an intentional abort, retry on network errors
+                if (!controllerRef.current?.signal.aborted) {
+                    const isNetworkError = error instanceof TypeError || (error instanceof Error && error.message?.includes('fetch'));
+                    if (isNetworkError) {
+                        console.log('Network error, retrying...');
+                        setTimeout(() => connectWithFreshToken(), 2000);
+                    } else {
+                        setOutput('Connection failed. Please try again.');
+                        setLoading(false);
+                    }
+                }
+            }
+        };
+
+        // Start the connection
+        connectWithFreshToken();
     }
 
     return (
